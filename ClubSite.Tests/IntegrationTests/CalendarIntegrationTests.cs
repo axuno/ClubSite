@@ -3,13 +3,7 @@
 // of the MIT license. See the LICENSE file for details.
 // https://github.com/axuno/ClubSite
 
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
-using System.Threading.Tasks;
 using ClubSite.Models;
 using ClubSite.Pages;
 using ClubSite.Services;
@@ -17,12 +11,12 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc.ApplicationParts;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Playwright;
-using Microsoft.Playwright.NUnit;
 using Moq;
 using NodaTime;
 using NUnit.Framework;
@@ -45,10 +39,9 @@ namespace ClubSite.Tests.IntegrationTests;
 /// </summary>
 [TestFixture]
 [Category("Integration")]
-public class CalendarPlaywrightTests : PageTest
+public class CalendarIntegrationTests : IntegrationTestBase
 {
     private WebApplication? _app;
-    private string _baseUrl = string.Empty;
     private Guid _pageId;
     private Guid _bvvMediaId;
     private Guid _clubMediaId;
@@ -180,16 +173,13 @@ public class CalendarPlaywrightTests : PageTest
         _storage.SetFile(_bvvMediaId, bvvIcs);
         _storage.SetFile(_clubMediaId, clubIcs);
 
-        var port = GetFreePort();
-        _baseUrl = $"http://127.0.0.1:{port}";
-
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
-            ContentRootPath = Path.Combine(FindSolutionDirectory(), "ClubSite"),
+            ContentRootPath = Path.Combine(IntegrationTestHelpers.FindSolutionDirectory(), "ClubSite"),
             WebRootPath = "wwwroot",
             EnvironmentName = "Development"
         });
-        builder.WebHost.UseUrls(_baseUrl);
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
 
         var pageData = new CalendarPage
@@ -262,6 +252,7 @@ public class CalendarPlaywrightTests : PageTest
         _app.MapRazorPages();
 
         await _app.StartAsync();
+        BaseUrl = _app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
     }
 
     [OneTimeTearDown]
@@ -277,11 +268,7 @@ public class CalendarPlaywrightTests : PageTest
     [Test]
     public async Task CalendarPage_RendersUpcomingFiltersModesLinksAndUpdatesLive()
     {
-        var url = $"{_baseUrl}/termine";
-        var response = await Page.GotoAsync(url, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
-
-        response.Should().NotBeNull();
-        response!.Status.Should().Be((int)HttpStatusCode.OK);
+        await GotoOkAsync($"{BaseUrl}/termine", WaitUntilState.DOMContentLoaded);
 
         // Heading & footer show real title and last-updated timestamp instead of hardcoded Version: 2.0
         var pageText = await Page.TextContentAsync("body");
@@ -352,9 +339,7 @@ public class CalendarPlaywrightTests : PageTest
     [Test]
     public async Task CalendarPage_BindsPastModeAndFiltersAndShowsSixMonthWindow()
     {
-        var response = await Page.GotoAsync($"{_baseUrl}/termine?Mode=past&TeamFilter=Damen%201&CategoryFilter=Spieltag");
-
-        response!.Status.Should().Be((int)HttpStatusCode.OK);
+        await GotoOkAsync($"{BaseUrl}/termine?Mode=past&TeamFilter=Damen%201&CategoryFilter=Spieltag");
         (await Page.Locator("#Mode").InputValueAsync()).Should().Be(nameof(CalendarDisplayMode.Past));
         (await Page.Locator("#TeamFilter").InputValueAsync()).Should().Be("Damen 1");
         (await Page.Locator("#CategoryFilter").InputValueAsync()).Should().Be("Spieltag");
@@ -368,34 +353,10 @@ public class CalendarPlaywrightTests : PageTest
     [TestCase("99")]
     public async Task CalendarPage_InvalidModeUsesUpcomingAndShowsWarningEvenWithOneFilteredEvent(string mode)
     {
-        var response = await Page.GotoAsync($"{_baseUrl}/termine?Mode={mode}&CategoryFilter=Heimspieltag");
-
-        response!.Status.Should().Be((int)HttpStatusCode.OK);
+        await GotoOkAsync($"{BaseUrl}/termine?Mode={mode}&CategoryFilter=Heimspieltag");
         (await Page.Locator("#Mode").InputValueAsync()).Should().Be(nameof(CalendarDisplayMode.Upcoming));
         (await Page.Locator("tbody tr").CountAsync()).Should().Be(1);
         (await Page.Locator("tbody").TextContentAsync()).Should().Contain("Damen 1 Heimspieltag");
         (await Page.GetByRole(AriaRole.Status).TextContentAsync()).Should().Contain("Die Terminliste wurde begrenzt");
-    }
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
-    private static string FindSolutionDirectory()
-    {
-        var current = new DirectoryInfo(AppContext.BaseDirectory);
-        while (current != null)
-        {
-            if (File.Exists(Path.Combine(current.FullName, "ClubSite.slnx")))
-            {
-                return current.FullName;
-            }
-            current = current.Parent;
-        }
-
-        throw new DirectoryNotFoundException("Could not locate ClubSite.slnx.");
     }
 }

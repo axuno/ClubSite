@@ -4,35 +4,29 @@
 // https://github.com/axuno/ClubSite
 
 using System.Diagnostics;
-using System.Net;
 using System.Xml.Linq;
 using FluentAssertions;
 using Microsoft.Playwright;
-using Microsoft.Playwright.NUnit;
-using MimeKit;
 using NUnit.Framework;
 
 namespace ClubSite.Tests.IntegrationTests;
 
 [TestFixture]
 [Category("Integration")]
-public class PlaywrightBasicIntegrationTests : PageTest
+public class BasicIntegrationTests : IntegrationTestBase
 {
-    private const string BaseUrl = "http://127.0.0.1:50789";
     private readonly HttpClient _client = new();
+    private readonly MailDirectory _mailDirectory = new();
     private Process _appProcess;
     private IReadOnlyList<string> _sitemapPaths = [];
-    private readonly string _mailDirectory = Path.Combine(Path.GetTempPath(), "ClubSite.Playwright.Tests", Guid.NewGuid().ToString("N"));
 
     [OneTimeSetUp]
     public async Task StartApplicationAndLoadSitemap()
     {
-        var solutionDirectory = FindSolutionDirectory();
+        var solutionDirectory = IntegrationTestHelpers.FindSolutionDirectory();
         var projectPath = Path.Combine(solutionDirectory, "ClubSite", "ClubSite.csproj");
-        Directory.CreateDirectory(_mailDirectory);
-
-        foreach (var file in Directory.GetFiles(_mailDirectory, "*.eml"))
-            File.Delete(file);
+        BaseUrl = $"http://127.0.0.1:{IntegrationTestHelpers.GetFreePort()}";
+        _mailDirectory.Clear();
 
         _appProcess = Process.Start(new ProcessStartInfo
         {
@@ -43,7 +37,7 @@ public class PlaywrightBasicIntegrationTests : PageTest
             Environment =
             {
                 ["ASPNETCORE_ENVIRONMENT"] = "Development",
-                ["MailSettings__Sender__File__Path"] = _mailDirectory
+                ["MailSettings__Sender__File__Path"] = _mailDirectory.DirectoryPath
             }
         }) ?? throw new InvalidOperationException("Could not start the ClubSite application.");
 
@@ -77,10 +71,7 @@ public class PlaywrightBasicIntegrationTests : PageTest
     {
         _client.Dispose();
 
-        if (Directory.Exists(_mailDirectory))
-        {
-            Directory.Delete(_mailDirectory, recursive: true);
-        }
+        _mailDirectory.Delete();
 
         if (_appProcess is not null && !_appProcess.HasExited)
         {
@@ -95,11 +86,8 @@ public class PlaywrightBasicIntegrationTests : PageTest
     {
         foreach (var path in _sitemapPaths)
         {
-            var response = await Page.GotoAsync(GetAbsoluteUrl(path).ToString(),
-                new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+            var response = await GotoOkAsync(GetAbsoluteUrl(path).ToString(), WaitUntilState.DOMContentLoaded);
 
-            response.Should().NotBeNull($"{path} should return a page response");
-            response!.Status.Should().Be((int)HttpStatusCode.OK, $"{path} should return HTTP 200");
             response.Headers["content-type"].Should().StartWith("text/html", $"{path} should return HTML");
         }
     }
@@ -107,33 +95,14 @@ public class PlaywrightBasicIntegrationTests : PageTest
     [Test]
     public async Task SubmitContactForm_WithValidData()
     {
-        ClearMailDirectory();
+        _mailDirectory.Clear();
 
         var contactPath = _sitemapPaths.FirstOrDefault(path =>
             path.Contains("kontakt", StringComparison.OrdinalIgnoreCase)) ?? "/kontakt";
 
-        var response = await Page.GotoAsync(GetAbsoluteUrl(contactPath).ToString(),
-            new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+        await GotoOkAsync(GetAbsoluteUrl(contactPath).ToString(), WaitUntilState.DOMContentLoaded);
 
-        response.Should().NotBeNull();
-        response!.Status.Should().Be((int)HttpStatusCode.OK);
-
-        var captchaImage = Page.Locator("#CaptchaImage");
-        await captchaImage.WaitForAsync();
-
-        var captchaSource = await captchaImage.GetAttributeAsync("src");
-        captchaSource.Should().NotBeNullOrEmpty();
-
-        var captchaUrl = new Uri(new Uri(BaseUrl), captchaSource!).ToString();
-        var captchaSvg = await Page.EvaluateAsync<string>(
-            "async src => { const response = await fetch(src); if (!response.ok) throw new Error(response.status); return await response.text(); }",
-            captchaUrl);
-        var captchaDocument = XDocument.Parse(captchaSvg);
-        var captchaText = captchaDocument.Descendants()
-            .First(element => element.Name.LocalName == "text")
-            .Value;
-
-        var captchaResult = CalculateCaptchaResult(captchaText);
+        var captchaResult = await SolveCaptchaAsync();
 
         await Page.Locator("#Email").FillAsync("playwright@example.com");
         await Page.Locator("#Gender").SelectOptionAsync("m");
@@ -144,31 +113,20 @@ public class PlaywrightBasicIntegrationTests : PageTest
         await Page.Locator("#Message").FillAsync("Automated test of the contact form.");
         await Page.Locator("#Captcha").FillAsync(captchaResult.ToString());
 
-        var navigationTask = Page.WaitForURLAsync("**/kontakt:nachricht-erhalten",
-            new PageWaitForURLOptions { Timeout = 30_000 });
-
-        await Page.Locator("button[type='submit']").ClickAsync();
-        await navigationTask;
+        await SubmitFormAndWaitForUrlAsync("**/kontakt:nachricht-erhalten");
 
         Page.Url.Should().Contain("/kontakt:nachricht-erhalten");
 
-        var mailFile = await WaitForMailAsync(TimeSpan.FromSeconds(10));
-        var mail = await MimeMessage.LoadAsync(mailFile);
+        var mail = await _mailDirectory.WaitForMessageAsync(TimeSpan.FromSeconds(10));
 
-        mail.Subject.Should().Be("Playwright Contact Form Test");
-        mail.From.Mailboxes.Should().ContainSingle(mailbox =>
-            mailbox.Address == "noreply@volleyballclub.de");
-        mail.ReplyTo.Mailboxes.Should().ContainSingle(mailbox =>
-            mailbox.Address == "playwright@example.com");
-        mail.TextBody.Should().Contain("Automated test of the contact form.");
-        mail.TextBody.Should().Contain("Playwright Test");
-        mail.TextBody.Should().Contain("E-Mail:  playwright@example.com");
+        AssertFormMail(mail, "Playwright Contact Form Test", "playwright@example.com",
+            "Automated test of the contact form.", "Playwright Test", "E-Mail:  playwright@example.com");
     }
 
     [Test]
     public async Task SubmitTrialTrainingForm_WithValidData()
     {
-        ClearMailDirectory();
+        _mailDirectory.Clear();
 
         var trialTrainingPath = _sitemapPaths.FirstOrDefault(path =>
             path.Equals("/training/ausprobieren", StringComparison.OrdinalIgnoreCase));
@@ -177,30 +135,9 @@ public class PlaywrightBasicIntegrationTests : PageTest
             "the sitemap should contain the trial-training form page. Available paths: {0}",
             string.Join(", ", _sitemapPaths));
 
-        var trialTrainingUrl = GetAbsoluteUrl(trialTrainingPath!).ToString();
-        var response = await Page.GotoAsync(trialTrainingUrl,
-            new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+        await GotoOkAsync(GetAbsoluteUrl(trialTrainingPath!).ToString(), WaitUntilState.DOMContentLoaded);
 
-        response.Should().NotBeNull();
-        response!.Status.Should().Be((int)HttpStatusCode.OK,
-            "trial-training page should exist at {0}", trialTrainingUrl);
-
-        var captchaImage = Page.Locator("#CaptchaImage");
-        await captchaImage.WaitForAsync();
-
-        var captchaSource = await captchaImage.GetAttributeAsync("src");
-        captchaSource.Should().NotBeNullOrEmpty();
-
-        var captchaUrl = new Uri(new Uri(BaseUrl), captchaSource!).ToString();
-        var captchaSvg = await Page.EvaluateAsync<string>(
-            "async src => { const response = await fetch(src); if (!response.ok) throw new Error(response.status); return await response.text(); }",
-            captchaUrl);
-        var captchaDocument = XDocument.Parse(captchaSvg);
-        var captchaText = captchaDocument.Descendants()
-            .First(element => element.Name.LocalName == "text")
-            .Value;
-
-        var captchaResult = CalculateCaptchaResult(captchaText);
+        var captchaResult = await SolveCaptchaAsync();
 
         await Page.Locator("#Gender").SelectOptionAsync("m");
         await Page.Locator("#FirstName").FillAsync("Playwright");
@@ -214,25 +151,14 @@ public class PlaywrightBasicIntegrationTests : PageTest
         await Page.Locator("#Comment").FillAsync("Automated Playwright trial-training request.");
         await Page.Locator("#Captcha").FillAsync(captchaResult.ToString());
 
-        var navigationTask = Page.WaitForURLAsync("**/probetraining:anfrage-erhalten",
-            new PageWaitForURLOptions { Timeout = 30_000 });
-
-        await Page.Locator("button[type='submit']").ClickAsync();
-        await navigationTask;
+        await SubmitFormAndWaitForUrlAsync("**/probetraining:anfrage-erhalten");
 
         Page.Url.Should().Contain("/probetraining:anfrage-erhalten");
 
-        var mailFile = await WaitForMailAsync(TimeSpan.FromSeconds(10));
-        var mail = await MimeMessage.LoadAsync(mailFile);
+        var mail = await _mailDirectory.WaitForMessageAsync(TimeSpan.FromSeconds(10));
 
-        mail.Subject.Should().Be("Anfrage: Probetraining");
-        mail.From.Mailboxes.Should().ContainSingle(mailbox =>
-            mailbox.Address == "noreply@volleyballclub.de");
-        mail.ReplyTo.Mailboxes.Should().ContainSingle(mailbox =>
-            mailbox.Address == "playwright-trial@example.com");
-        mail.TextBody.Should().Contain("Automated Playwright trial-training request.");
-        mail.TextBody.Should().Contain("Alter: 25");
-        mail.TextBody.Should().Contain("E-Mail:  playwright-trial@example.com");
+        AssertFormMail(mail, "Anfrage: Probetraining", "playwright-trial@example.com",
+            "Automated Playwright trial-training request.", "Alter: 25", "E-Mail:  playwright-trial@example.com");
     }
 
     #region *** Helper Methods
@@ -265,78 +191,6 @@ public class PlaywrightBasicIntegrationTests : PageTest
         }
 
         throw new TimeoutException("The ClubSite application did not become ready within 60 seconds.");
-    }
-
-    private static Uri GetAbsoluteUrl(string url) => new(new Uri(BaseUrl), url);
-
-    private static string FindSolutionDirectory()
-    {
-        var directory = new DirectoryInfo(TestContext.CurrentContext.TestDirectory);
-
-        while (directory is not null)
-        {
-            if (directory.GetFiles("ClubSite.slnx").Length > 0)
-            {
-                return directory.FullName;
-            }
-
-            directory = directory.Parent;
-        }
-
-        throw new DirectoryNotFoundException("Could not find the ClubSite.slnx solution directory.");
-    }
-
-    private void ClearMailDirectory()
-    {
-        if (!Directory.Exists(_mailDirectory))
-            Directory.CreateDirectory(_mailDirectory);
-
-        foreach (var file in Directory.GetFiles(_mailDirectory, "*.eml"))
-            File.Delete(file);
-    }
-
-    private async Task<string> WaitForMailAsync(TimeSpan timeout)
-    {
-        var deadline = DateTime.UtcNow + timeout;
-
-        while (DateTime.UtcNow < deadline)
-        {
-            var mailFile = Directory.Exists(_mailDirectory)
-                ? Directory.GetFiles(_mailDirectory, "*.eml")
-                    .OrderByDescending(File.GetLastWriteTimeUtc)
-                    .FirstOrDefault()
-                : null;
-
-            if (mailFile is not null)
-                return mailFile;
-
-            await Task.Delay(100);
-        }
-
-        throw new TimeoutException(
-            $"The contact-form mail was not created in {_mailDirectory} within {timeout.TotalSeconds:0} seconds.");
-    }
-
-    private static int CalculateCaptchaResult(string expression)
-    {
-        var match = System.Text.RegularExpressions.Regex.Match(
-            expression.Trim(),
-            @"^(\d+)\s*([+*\-/–])\s*(\d+)$");
-
-        match.Success.Should().BeTrue($"captcha expression '{expression}' should be supported");
-
-        var firstNumber = int.Parse(match.Groups[1].Value);
-        var operatorCharacter = match.Groups[2].Value;
-        var secondNumber = int.Parse(match.Groups[3].Value);
-
-        return operatorCharacter switch
-        {
-            "+" => firstNumber + secondNumber,
-            "-" or "–" => firstNumber - secondNumber,
-            "*" => firstNumber * secondNumber,
-            "/" => firstNumber / secondNumber,
-            _ => throw new InvalidOperationException($"Unsupported captcha operator: {operatorCharacter}")
-        };
     }
 
     #endregion
