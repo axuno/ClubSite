@@ -13,6 +13,26 @@
     }
 }
 
+@section styles
+{
+    <style type="text/css">
+        /* Flag the hovered table row with a dark left border */
+        .table-striped > tbody > tr > td:first-child {
+            position: relative;
+        }
+
+        .table-striped > tbody > tr:hover > td:first-child::before {
+            content: "";
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            width: 4px;
+            background-color: #30405E;
+        }
+    </style>
+}
+
 <div class="mx-3 py-2">
     <div>
         <h2 class="h2 text-primary">@pageTitle</h2>
@@ -78,7 +98,7 @@
         else
         {
             <div class="table-responsive">
-                <table class="table table-light table-striped table-hover align-middle mb-0">
+                <table class="table table-striped align-middle mb-0">
                     <thead class="table-primary">
                         <tr>
                             <th scope="col" style="width: 110px">Datum</th>
